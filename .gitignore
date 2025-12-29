@@ -25,3 +25,7 @@ barrier
 .DS_Store
 *.dSYM
 *.pcap
+# 排除实验报告文档
+LAB5实验报告.md
+LAB5实验报告.html
+Lab4_文件系统实验报告.md

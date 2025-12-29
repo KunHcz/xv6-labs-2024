@@ -365,6 +365,11 @@ exit(int status)
   end_op();
   p->cwd = 0;
 
+#ifdef LAB_NET
+  // Clean up network bindings and queued packets
+  netcleanup(p);
+#endif
+
   acquire(&wait_lock);
 
   // Give any children to init.

@@ -57,6 +57,7 @@ e1000_init(uint32 *xregs)
     if (!rx_bufs[i])
       panic("e1000");
     rx_ring[i].addr = (uint64) rx_bufs[i];
+    rx_ring[i].length = 2048; // 缓冲区大小
   }
   regs[E1000_RDBAL] = (uint64) rx_ring;
   if(sizeof(rx_ring) % 128 != 0)
@@ -101,8 +102,59 @@ e1000_transmit(char *buf, int len)
   // the TX descriptor ring so that the e1000 sends it. Stash
   // a pointer so that it can be freed after send completes.
   //
-
+  acquire(&e1000_lock);
   
+  // 第一步：清理所有已完成的发送缓冲区
+  // TDH是硬件维护的，指向下一个要发送的描述符
+  // TDT是软件维护的，指向下一个要填充的描述符
+  // 我们需要检查从TDH到TDT之间的所有描述符，释放那些DD标志位被设置的缓冲区
+  int tdh = regs[E1000_TDH];
+  int tdt = regs[E1000_TDT];
+  
+  // 清理已完成的发送缓冲区
+  while(tdh != tdt) {
+    if((tx_ring[tdh].status & E1000_TXD_STAT_DD) != 0) {
+      if(tx_bufs[tdh]) {
+        kfree(tx_bufs[tdh]);
+        tx_bufs[tdh] = 0;
+      }
+      tx_ring[tdh].status = 0;
+      tdh = (tdh + 1) % TX_RING_SIZE;
+      regs[E1000_TDH] = tdh;
+    } else {
+      break;
+    }
+  }
+  
+  // 第二步：获取下一个描述符位置（Tail指针）
+  int idx = regs[E1000_TDT];
+  
+  // 第三步：检查发送环是否溢出
+  // 如果描述符的 DD 标志位为0，说明网卡还在处理这个描述符，发送环已满
+  if((tx_ring[idx].status & E1000_TXD_STAT_DD) == 0) {
+    release(&e1000_lock);
+    return -1;
+  }
+  
+  // 第四步：释放之前该描述符对应的缓冲区（如果有）
+  if(tx_bufs[idx]) {
+    kfree(tx_bufs[idx]);
+    tx_bufs[idx] = 0;
+  }
+  
+  // 第五步：填充描述符
+  tx_ring[idx].addr = (uint64) buf;
+  tx_ring[idx].length = len;
+  tx_ring[idx].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS; // End of Packet, Report Status
+  tx_ring[idx].status = 0; // 清除状态位，等待网卡设置
+  
+  // 第六步：保存缓冲区指针，用于之后释放
+  tx_bufs[idx] = buf;
+  
+  // 第七步：更新 E1000_TDT 寄存器（加1取模）
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+  
+  release(&e1000_lock);
   return 0;
 }
 
@@ -115,7 +167,53 @@ e1000_recv(void)
   // Check for packets that have arrived from the e1000
   // Create and deliver a buf for each packet (using net_rx()).
   //
-
+  acquire(&e1000_lock);
+  
+  // 第一步：获取下一个要处理的描述符位置
+  // RDT 指向最后一个已处理的描述符，所以下一个是 (RDT + 1) % RX_RING_SIZE
+  int idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+  
+  // 循环处理所有待处理的描述符
+  while((rx_ring[idx].status & E1000_RXD_STAT_DD) != 0) {
+    // 第二步：检查是否有新数据包（DD标志位已检查）
+    
+    // 第四步：调用 net_rx() 传递数据包
+    char *buf = (char *)rx_ring[idx].addr;
+    int len = rx_ring[idx].length;
+    
+    // 第五步：分配新缓冲区替换接收环中的缓冲区（在调用 net_rx 之前）
+    // 因为 net_rx 会释放缓冲区，所以我们需要先分配新缓冲区
+    char *new_buf = kalloc();
+    if(!new_buf) {
+      // 如果分配失败，跳过这个包（保持接收环缓冲区不变）
+      // 注意：这会导致数据包丢失，但避免了内存泄漏
+      rx_ring[idx].status = 0;
+      idx = (idx + 1) % RX_RING_SIZE;
+      continue;
+    }
+    
+    // 更新描述符，使其指向新缓冲区（用于下次接收）
+    rx_ring[idx].addr = (uint64) new_buf;
+    rx_ring[idx].length = 2048; // 缓冲区大小
+    rx_ring[idx].status = 0; // 清除状态位
+    rx_bufs[idx] = new_buf; // 更新缓冲区指针数组
+    
+    // 释放锁，因为 net_rx 可能会调用其他函数
+    release(&e1000_lock);
+    
+    // 调用 net_rx 传递数据包（net_rx 会负责释放 buf）
+    net_rx(buf, len);
+    
+    acquire(&e1000_lock);
+    
+    // 第六步：更新 E1000_RDT 寄存器
+    regs[E1000_RDT] = idx;
+    
+    // 移动到下一个描述符
+    idx = (idx + 1) % RX_RING_SIZE;
+  }
+  
+  release(&e1000_lock);
 }
 
 void
